@@ -50,11 +50,13 @@ async function fromRoutescan(chainId, token) {
   }));
 }
 
+// `proxyBase` is the base URL of the api/holders proxy (website), or a function
+// (slug, token, query) → OKLink JSON for callers that sign the request themselves (server).
 async function fromOklink(proxyBase, slug, token) {
-  const json = await fetchJson(
-    `${proxyBase}/api/holders/${slug}/${token}?offset=0&limit=100&sort=value%2Cdesc`,
-    { timeout: 12000 }
-  );
+  const query = "offset=0&limit=100&sort=value%2Cdesc";
+  const json = typeof proxyBase === "function"
+    ? await proxyBase(slug, token, query)
+    : await fetchJson(`${proxyBase}/api/holders/${slug}/${token}?${query}`, { timeout: 12000 });
   if (json.code !== 0 && json.code !== "0") throw new Error(`OKLink code ${json.code}: ${json.msg || "rejected"}`);
   const list = json.data?.hits || json.data?.holderList || [];
   return list.map((h) => ({ address: h.holderAddress, pctHint: parseFloat(h.rate ?? 0) * 100 }));
@@ -92,7 +94,10 @@ async function fromLogs(providers, token, onProgress, { maxBlocks = 300000, maxL
     while (to > 0 && scanned < maxBlocks && seen < maxLogs && Date.now() - t0 < budgetMs) {
       const from = Math.max(0, to - span + 1);
       try {
-        const logs = await provider.getLogs({ address: token, topics: [[TRANSFER, APPROVAL]], fromBlock: from, toBlock: to });
+        // Raw eth_getLogs: ethers' Log objects cost ~25 KB each, and one window can hold thousands
+        const logs = await provider.send("eth_getLogs", [{
+          address: token, topics: [[TRANSFER, APPROVAL]], fromBlock: ethers.toQuantity(from), toBlock: ethers.toQuantity(to),
+        }]);
         for (const l of logs) {
           if (l.topics[0] === TRANSFER) {
             bump(topicToAddress(l.topics[1]), 1);
@@ -141,8 +146,13 @@ async function topContracts(provider, token, list) {
 
   const tokenLc = token.toLowerCase();
   const unknown = enriched.filter((h) => h.isContract == null && h.address.toLowerCase() !== tokenLc);
-  const codes = await Promise.all(unknown.map((h) => provider.getCode(h.address)));
-  unknown.forEach((h, i) => { h.isContract = codes[i] !== "0x"; });
+  // Only "has code?" matters, but eth_getCode returns the whole bytecode (up to ~50 KB each):
+  // 25 at a time, keeping the boolean, so hundreds of bytecodes are never held at once.
+  for (let i = 0; i < unknown.length; i += 25) {
+    const slice = unknown.slice(i, i + 25);
+    const has = await Promise.all(slice.map((h) => provider.getCode(h.address).then((c) => c !== "0x")));
+    slice.forEach((h, j) => { h.isContract = has[j]; });
+  }
 
   const contracts = enriched.filter((h) => h.isContract && h.address.toLowerCase() !== tokenLc);
   const byBalance = [...contracts].sort((a, b) => {
