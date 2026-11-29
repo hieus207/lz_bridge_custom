@@ -32,6 +32,8 @@ export function providerFor(chainId, preferredUrl) {
   }
   return providers.get(chainId);
 }
+// A long-running process re-picks RPCs now and then (a public RPC that was fine an hour ago may be dead)
+export const clearProviderCache = () => providers.clear();
 
 // ─── Formatting / status ─────────────────────────────────────────────────────
 
@@ -66,7 +68,7 @@ function statusOf(available, capacity, decimals) {
 // ─── LayerZero ───────────────────────────────────────────────────────────────
 
 // chainKey → v2 mainnet eid (and back), from LayerZero's deployments registry.
-const loadLzEids = () => cached("lz-eids", async () => {
+export const loadLzEids = () => cached("lz-eids", async () => {
   const json = await fetchJson("https://metadata.layerzero-api.com/v1/metadata/deployments", { timeout: 25000 });
   const byKey = new Map();
   for (const [key, v] of Object.entries(json)) {
@@ -378,22 +380,24 @@ async function lzSolanaLimits({ token }) {
 
 const CCIP_SOLANA = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"; // CCIP keys Solana by genesis hash
 
-const loadCcipChains = () => cached("ccip-chains", async () => {
+export const loadCcipChains = () => cached("ccip-chains", async () => {
   const json = await fetchJson("https://docs.chain.link/api/ccip/v1/chains?environment=mainnet", { timeout: 20000 });
   const nameBySel = new Map();
   const selByChain = new Map(); // directory chain key (EVM id or Solana genesis) → selector
+  const registryByChain = new Map(); // directory chain key → TokenAdminRegistry (active pool per token)
   for (const family of Object.values(json.data || {})) {
     for (const [key, c] of Object.entries(family)) {
       if (!c.selector) continue;
       nameBySel.set(String(c.selector), c.displayName);
       selByChain.set(String(key), BigInt(c.selector));
+      if (c.tokenAdminRegistry) registryByChain.set(String(key), c.tokenAdminRegistry);
     }
   }
-  return { nameBySel, selByChain };
+  return { nameBySel, selByChain, registryByChain };
 });
 
 // Same token on every chain, from the CCIP directory (keyed by directory chain key)
-const loadCcipToken = (symbol) => cached(`ccip-token:${symbol}`, () =>
+export const loadCcipToken = (symbol) => cached(`ccip-token:${symbol}`, () =>
   fetchJson(`https://docs.chain.link/api/ccip/v1/tokens/${encodeURIComponent(symbol)}?environment=mainnet`, { timeout: 20000 })
     .then((j) => j.data || {}));
 

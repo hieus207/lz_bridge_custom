@@ -268,11 +268,14 @@ async function mintBurnTxs(provider, token, { chainId, blockTime, days, maxCalls
     const from = Math.max(oldest, to - span);
     const toBlock = to;
     try {
-      const ask = (topics) => provider.getLogs({ address: token, topics, fromBlock: from, toBlock });
+      // Raw eth_getLogs (plain JSON, hex block numbers): far lighter than ethers' Log objects
+      const ask = (topics) => provider.send("eth_getLogs", [{
+        address: token, topics, fromBlock: ethers.toQuantity(from), toBlock: ethers.toQuantity(toBlock),
+      }]);
       const logs = (await Promise.race([
         Promise.all([ask([TRANSFER_TOPIC, ethers.ZeroHash]), ask([TRANSFER_TOPIC, null, ethers.ZeroHash])]),
         new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 10000)),
-      ])).flat().sort((a, b) => b.blockNumber - a.blockNumber);
+      ])).flat().sort((a, b) => Number(b.blockNumber) - Number(a.blockNumber));
       for (const l of logs) if (!hashes.includes(l.transactionHash)) hashes.push(l.transactionHash);
       to = from - 1;
     } catch {

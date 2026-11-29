@@ -21,3 +21,7 @@
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+# bridgescan service bundle + cache
+/dist-server
+bridgescan-cache.json
