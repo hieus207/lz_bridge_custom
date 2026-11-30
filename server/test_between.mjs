@@ -46,6 +46,27 @@ const CASES = [
     status: "bridge", via: "Wormhole NTT",
   },
   {
+    name: "LayerZero: PACT Ethereum OFT → Aptos OFT (Kraken deposits PACT on Aptos)",
+    q: { src: 1, srcToken: "0x9102a20f4ad56026eeffa8e121b14a9f7575f43f", dst: "aptos", dstToken: "0xc546cc2dd26d9e9a4516b4514288bedf1085259fcb106b84b6469337f527fb92" },
+    status: "bridge", via: "LayerZero",
+    check: (r) => {
+      const lz = r.routes.find((x) => x.protocol === "LayerZero" && x.deliversDstToken);
+      if (lz?.dstContract !== "0x081e9fc91f9a890a1b465b5a7763047aa43e39b11359d335733f8247bf45c7a3") return `Aptos OFT ${lz?.dstContract} ≠ 0x081e9fc9…c7a3`;
+      if (lz.twoWay !== true) return "Aptos OFT get_peer(30101) must point back at the Ethereum OFT";
+      return null;
+    },
+  },
+  {
+    name: "LayerZero: PACT Aptos → Ethereum (reverse, read from the Ethereum OFT)",
+    q: { src: "aptos", srcToken: "0xc546cc2dd26d9e9a4516b4514288bedf1085259fcb106b84b6469337f527fb92", dst: 1, dstToken: "0x9102a20f4ad56026eeffa8e121b14a9f7575f43f" },
+    status: "bridge", via: "LayerZero",
+  },
+  {
+    name: "Aptos: a token with no lane is undecided, never 'none'",
+    q: { src: 1, srcToken: "0x514910771AF9Ca656af840dff83E8264EcF986CA", dst: "aptos", dstToken: "0x1" },
+    status: "unknown",
+  },
+  {
     name: "LayerZero: USDe Ethereum adapter → Arbitrum OFT",
     q: { src: 1, srcToken: "0x4c9EDD5852cd905f086C759E8383e09bff1E68B3", dst: 42161, dstToken: "0x5d3a1Ff2b6BAb83b63cd9AD0787074081a52ef34" },
     status: "bridge", via: "LayerZero",

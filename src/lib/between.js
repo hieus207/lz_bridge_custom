@@ -33,6 +33,13 @@ const UINT64_MAX = (1n << 64n) - 1n;
 
 const lc = (s) => (typeof s === "string" ? s.toLowerCase() : "");
 const isSol = (c) => c === SOLANA;
+// Aptos (gapscan 2026-11-30, PACT: Ethereum OFT → Aptos OFT, Kraken deposits PACT on Aptos). No detector runs on the
+// Aptos side: its lanes are read from the other chain's OFT (peers(30108)) and the Aptos OFT's own view functions.
+export const APTOS = "aptos";
+const APTOS_EID = 30108;
+const APTOS_API = "https://fullnode.mainnet.aptoslabs.com/v1";
+const isApt = (c) => c === APTOS;
+const aptNorm = (a) => "0x" + String(a || "").trim().toLowerCase().replace(/^0x/, "").padStart(64, "0");
 const errText = (e) => (e?.shortMessage || e?.message || String(e)).slice(0, 200);
 const withTimeout = (p, ms, label) => {
   let t;
@@ -41,7 +48,7 @@ const withTimeout = (p, ms, label) => {
 };
 
 // Same token? EVM case-insensitive, Solana exact.
-export const sameToken = (chain, a, b) => !!a && !!b && (isSol(chain) ? a === b : lc(a) === lc(b));
+export const sameToken = (chain, a, b) => !!a && !!b && (isSol(chain) ? a === b : isApt(chain) ? aptNorm(a) === aptNorm(b) : lc(a) === lc(b));
 
 const evmFrom32 = (b32) => ethers.getAddress("0x" + b32.slice(-40));
 const solFrom32 = (b32) => new PublicKey(ethers.getBytes(b32)).toBase58();
@@ -54,13 +61,17 @@ const short = (a) => (a && a.length > 14 ? `${a.slice(0, 8)}…${a.slice(-4)}` :
 
 export function normalizeSide(chain, token) {
   if (chain == null || token == null || token === "") throw new Error("missing chain or token");
+  if (String(chain).toLowerCase() === APTOS) {
+    if (!/^(0x)?[0-9a-fA-F]{1,64}$/.test(String(token).trim())) throw new Error(`not an Aptos address: ${token}`);
+    return { chain: APTOS, token: aptNorm(token), name: "Aptos" };
+  }
   const c = String(chain).toLowerCase() === SOLANA ? SOLANA : Number(chain);
   if (isSol(c)) {
     let pk;
     try { pk = new PublicKey(String(token).trim()); } catch { throw new Error(`not a Solana address: ${token}`); }
     return { chain: SOLANA, token: pk.toBase58(), name: "Solana" };
   }
-  if (!CHAINS[c]) throw new Error(`unsupported chain ${chain} (EVM: ${Object.keys(CHAINS).join(", ")}; or "solana")`);
+  if (!CHAINS[c]) throw new Error(`unsupported chain ${chain} (EVM: ${Object.keys(CHAINS).join(", ")}; or "solana", "aptos")`);
   if (!ethers.isAddress(String(token).trim().toLowerCase())) throw new Error(`not an EVM address: ${token}`);
   return { chain: c, token: ethers.getAddress(String(token).trim().toLowerCase()), name: chainName(c) };
 }
@@ -141,8 +152,35 @@ async function noCode(p, address) {
   return (await p.getCode(address)) === "0x";
 }
 
+// Aptos Move view call: POST /view → JSON array of return values; HTTP errors throw (never "absent")
+async function aptosView(fn, args = []) {
+  const r = await withTimeout(fetch(`${APTOS_API}/view`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ function: fn, type_arguments: [], arguments: args }),
+  }), 15000, "Aptos view");
+  const j = await r.json().catch(() => null);
+  if (!r.ok || !Array.isArray(j)) throw new Error(`Aptos view ${fn}: HTTP ${r.status} ${JSON.stringify(j).slice(0, 120)}`);
+  return j;
+}
+
+// The Aptos OFT behind an EVM peer: which fungible asset it credits and whether it points back at A
+async function aptosOftSide(addr, eidA, back32, ev) {
+  const [meta] = await aptosView(`${addr}::oft::metadata`);
+  const bToken = aptNorm(meta?.inner || meta);
+  let bToA = null;
+  try {
+    const [peer] = await aptosView(`${addr}::oft::get_peer`, [Number(eidA)]); // u32 must be a JSON number
+    bToA = lc(typeof peer === "string" ? peer : "") === lc(back32);
+    ev.push(`Aptos OFT ${addr}: metadata ${bToken}, get_peer(${eidA}) ${peer}`);
+  } catch (e) {
+    ev.push(`Aptos OFT ${addr}: metadata ${bToken}, get_peer(${eidA}) unreadable (${errText(e)})`);
+  }
+  return { bToken, bToA };
+}
+
 async function lzEid(chain) {
   if (isSol(chain)) return SOLANA_EID;
+  if (isApt(chain)) return APTOS_EID;
   const { byKey } = await loadLzEids();
   const eid = byKey.get(CHAINS[chain].lzKey);
   if (!eid) throw new Error(`LayerZero: no v2 eid known for ${chainName(chain)}`);
@@ -150,6 +188,7 @@ async function lzEid(chain) {
 }
 
 async function lzLane(A, contract, B) {
+  if (isApt(A.chain)) throw new Error("LayerZero: lanes are read from the EVM / Solana side of an Aptos pair");
   const [eidA, eidB] = await Promise.all([lzEid(A.chain), lzEid(B.chain)]);
   const ev = [];
   let aToken, peer32, aStore = null;
@@ -181,6 +220,11 @@ async function lzLane(A, contract, B) {
   if (!nonZero32(peer32)) return { aContract: aStore || contract, aToken, bContract: null, bToken: null, aToB: false, bToA: null, evidence: ev };
 
   const back32 = isSol(A.chain) ? solTo32(aStore) : pad32(contract);
+  if (isApt(B.chain)) {
+    const addr = aptNorm(peer32);
+    const { bToken, bToA } = await aptosOftSide(addr, eidA, back32, ev);
+    return { aContract: aStore || contract, aToken, bContract: addr, bToken, aToB: true, bToA, evidence: ev };
+  }
   if (isSol(B.chain)) {
     const store = solFrom32(peer32);
     const t = await resolveSolanaOft(sol(), store);
@@ -528,6 +572,7 @@ async function portalArrival(S, D) {
 
 async function scanSide(S, { proxyBase, timeoutMs }) {
   const errors = [];
+  if (isApt(S.chain)) return { state: null, errors }; // no detector on Aptos: its lanes come from the other side
   let state;
   try {
     state = await withTimeout(
@@ -733,7 +778,7 @@ export async function scanBetween({ src, srcToken, dst, dstToken, proxyBase, sid
   const srcSymbol = sSide.state?.meta?.token?.symbol || dSide.state?.meta?.token?.symbol
     || Object.values(sSide.state?.protocols || {}).flatMap((p) => p.findings).map((f) => detail(f, "Symbol")).find(Boolean) || null;
   let srcDecimals = sSide.state?.meta?.token?.decimals ?? null;
-  if (srcDecimals == null && !isSol(S.chain)) {
+  if (srcDecimals == null && !isSol(S.chain) && !isApt(S.chain)) {
     const [d] = await multicall(await evm(S.chain), [{ target: S.token, iface: ERC20, fn: "decimals" }]).catch(() => [null]);
     if (d != null) srcDecimals = Number(d);
   }
@@ -842,6 +887,10 @@ export async function scanBetween({ src, srcToken, dst, dstToken, proxyBase, sid
   routes.sort((a, b) => Number(b.deliversDstToken) - Number(a.deliversDstToken));
 
   const delivering = routes.filter((r) => r.deliversDstToken);
+  // Aptos has no detector of its own (only lanes read from the other side): nothing found ≠ "no bridge"
+  if (!delivering.length && (isApt(S.chain) || isApt(D.chain))) {
+    errors.push("Aptos: no detector on the Aptos side (Aptos-native bridges are not scanned) — undecided, not 'none'");
+  }
   const status = delivering.length ? "bridge" : errors.length ? "unknown" : "none";
   return {
     status,
