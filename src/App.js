@@ -4,6 +4,7 @@ import Bridge from "./pages/Bridge";
 import Solana from "./pages/Solana";
 import BridgeScan from "./pages/BridgeScan";
 import Gateway from "./pages/Gateway";
+import Portal from "./pages/Portal";
 import TopNav from "./components/shell/TopNav";
 import MarketBackground from "./components/shell/MarketBackground";
 
@@ -28,6 +29,7 @@ function App() {
         <Route path="/scan" element={<BridgeScan />} />
         <Route path="/solana" element={<Solana />} />
         <Route path="/gateway" element={<Gateway />} />
+        <Route path="/portal" element={<Portal />} />
         <Route path="/nexus" element={<NexusRedirect />} />
       </Routes>
     </Router>
