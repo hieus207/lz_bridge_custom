@@ -294,7 +294,7 @@ export default function Portal() {
     say(`VAA: ${t.amount.toString()} units (8 dp) → ${t.toChain === SOL_WH_CHAIN ? new PublicKey(t.to).toBase58() : "0x" + Buffer.from(t.to).toString("hex").slice(-40)}`);
     const dstC = chainOf(p.dstChainId);
     if (p.dstChainId === SOLANA) {
-      if (!sol.signer) throw new Error("connect the Solana wallet (Phantom) to redeem");
+      if (!sol.signer) throw new Error("connect a Solana wallet (Phantom / Solflare / OKX) to redeem");
       const r = await solRedeem({ connection: solConnection(), wallet: sol.signer, vaa, say });
       if (r.already) say("already redeemed on Solana"); else say(`✓ delivered on Solana to token account ${r.to}: ${txUrl(SOLANA, r.signature)}`);
       savePending(null); setPending(null);
@@ -403,7 +403,7 @@ export default function Portal() {
   const createAta = async () => {
     setBusy(true);
     try {
-      if (!sol.signer) throw new Error("connect Phantom first (it pays the ~0.002 SOL rent)");
+      if (!sol.signer) throw new Error("connect a Solana wallet first (it pays the ~0.002 SOL rent)");
       const sig = await solCreateAta(solConnection(), sol.signer, route.dstToken, recipient);
       say(`token account created ${txUrl(SOLANA, sig)}`);
       setAta(await solAtaState(solConnection(), route.dstToken, recipient));
@@ -414,16 +414,27 @@ export default function Portal() {
   const input = "border-[1.5px] border-[var(--line-2)] bg-[var(--surface)] px-2 py-1.5 text-xs font-mono focus:outline-none focus:border-[var(--ink)] min-w-0";
   const select = "border-[1.5px] border-[var(--line-2)] bg-[var(--surface)] px-2 py-1.5 text-xs";
   const usd = (v) => "$" + Math.round(v).toLocaleString();
+  // wallet pickers: EVM = MetaMask / OKX (useWallet), Solana = Phantom / Solflare / OKX (useSolanaWallet)
+  const SolConnect = () => (
+    <span className="flex gap-1">
+      {[["phantom", "Phantom"], ["solflare", "Solflare"], ["okx", "OKX"]].map(([t, l]) => (
+        <button key={t} type="button" onClick={() => sol.connect(t)} className="btn-primary px-3 h-8 text-xs">{l}</button>
+      ))}
+    </span>
+  );
+  const EvmConnect = () => (
+    <span className="flex gap-1">
+      {[["metamask", "MetaMask"], ["okx", "OKX"]].map(([t, l]) => (
+        <button key={t} type="button" onClick={() => evm.connect(t)} className="btn-primary px-3 h-8 text-xs">{l}</button>
+      ))}
+    </span>
+  );
   const WalletChip = ({ isSol }) => {
     const w = isSol ? sol : evm;
-    if (!w.address) {
-      return isSol
-        ? <button type="button" onClick={() => sol.connect("phantom")} className="btn-primary px-3 h-8 text-xs">Phantom</button>
-        : <button type="button" onClick={() => evm.connect("metamask")} className="btn-primary px-3 h-8 text-xs">Connect wallet</button>;
-    }
+    if (!w.address) return isSol ? <SolConnect /> : <EvmConnect />;
     return (
       <span className="flex items-center gap-2 text-xs font-mono">
-        {isSol ? "◎" : "⟠"} {w.address.slice(0, 6)}…{w.address.slice(-4)}
+        {isSol ? "◎" : "⟠"} {w.walletType || ""} {w.address.slice(0, 6)}…{w.address.slice(-4)}
         {!isSol && evm.chainId !== srcChainId && !srcIsSol && <button type="button" onClick={() => evm.switchChain(srcChainId).catch(fail)} className="btn-outline px-2 h-7 text-[11px]">Switch to {src?.name}</button>}
         <button type="button" onClick={w.disconnect} className="p-1 rounded hover:bg-red-100" title="Disconnect"><LogOut className="w-4 h-4 text-red-500" /></button>
       </span>
@@ -508,14 +519,15 @@ export default function Portal() {
             <select className={select} value={dstChainId} onChange={(e) => { setDstChainId(parseChain(e.target.value, 8453)); setRecipient(""); recipientTouched.current = false; }}>
               {PORTAL_CHAINS.filter((c) => c.id !== srcChainId).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
-            {dstIsSol && !sol.address && <button type="button" onClick={() => sol.connect("phantom")} className="btn-outline px-3 h-8 text-xs">Phantom</button>}
+            {dstIsSol && !sol.address && <SolConnect />}
+            {!dstIsSol && !evm.address && <EvmConnect />}
             <input className={input + " flex-1"} value={recipient} onChange={(e) => { recipientTouched.current = true; setRecipient(e.target.value.trim()); }} placeholder={dstIsSol ? "Solana wallet address" : "recipient address (defaults to your wallet)"} spellCheck={false} />
           </div>
           {route && (
             <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
               <Row k="Delivers" v={<a className="underline" target="_blank" rel="noreferrer" href={tokenUrl(dstChainId, route.dstToken)}>{route.dstToken}</a>} cls="text-[var(--up)]" />
               <Row k="How" v={`${dst.name} Token Bridge will ${route.kind} · redeem = your tx on ${dst.name}`} />
-              {dstIsSol && ata && <Row k="Token account" v={ata.exists ? `${ata.ata} · exists (${ata.uiAmount} held)` : <span>{ata.ata} · MISSING <button type="button" disabled={busy} onClick={createAta} className="btn-outline px-2 h-6 text-[11px] ml-2">Create (Phantom, ~0.002 SOL)</button></span>} cls={ata.exists ? "text-[var(--up)]" : "text-[var(--down)]"} />}
+              {dstIsSol && ata && <Row k="Token account" v={ata.exists ? `${ata.ata} · exists (${ata.uiAmount} held)` : <span>{ata.ata} · MISSING <button type="button" disabled={busy || !sol.signer} onClick={createAta} className="btn-outline px-2 h-6 text-[11px] ml-2">Create (Solana wallet pays ~0.002 SOL)</button></span>} cls={ata.exists ? "text-[var(--up)]" : "text-[var(--down)]"} />}
             </dl>
           )}
           {coin && dst && (
