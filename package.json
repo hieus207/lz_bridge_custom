@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "dependencies": {
+    "@certusone/wormhole-sdk": "^0.10.18",
     "@coral-xyz/anchor": "^0.32.1",
     "@craco/craco": "^7.1.0",
     "@layerzerolabs/oft-v2-solana-sdk": "^3.0.168",

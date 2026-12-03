@@ -24,11 +24,22 @@
             crypto: require.resolve('crypto-browserify'),
           };
 
+          const path = require('path');
+          const inWormholeSdk = (res) => /@certusone[\\/]wormhole-sdk[\\/]lib[\\/]esm/.test(res.context || '');
           webpackConfig.plugins = [
             ...webpackConfig.plugins,
             new webpack.ProvidePlugin({
               Buffer: ['buffer', 'Buffer'],
               process: 'process/browser',
+            }),
+            // @certusone/wormhole-sdk: only its Solana account / instruction modules are used (Portal page).
+            // Their imports of the SDK's root `vaa` and `utils` modules (ethers v5, Aptos, Injective, NEAR…)
+            // are pointed at small shims; the SDK's own `solana/utils` ("../../utils" from two levels) stays.
+            new webpack.NormalModuleReplacementPlugin(/^(\.\.\/)+vaa(\/wormhole)?$/, (res) => {
+              if (inWormholeSdk(res)) res.request = path.resolve(__dirname, 'src/shims/wormhole-vaa.js');
+            }),
+            new webpack.NormalModuleReplacementPlugin(/^\.\.\/\.\.\/\.\.\/utils$/, (res) => {
+              if (inWormholeSdk(res) && /[\\/]solana[\\/]/.test(res.context)) res.request = path.resolve(__dirname, 'src/shims/wormhole-utils.js');
             }),
           ];
 
