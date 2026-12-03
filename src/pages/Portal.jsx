@@ -11,7 +11,7 @@ import { makeProvider } from "../lib/onchain";
 import { fetchJson } from "../lib/http";
 import {
   SOL_WH_CHAIN, solConnection, solEmitterHex, isSolAddress, toHex32, solTokenInfo, solWrappedMint, solAtaState, solCreateAta,
-  solTransfer, solRedeem,
+  solTransfer, solRedeem, solSequence, parseTransferVaa,
 } from "../lib/portalSolana";
 
 // Wormhole Portal Token Bridge, called directly: lock/burn on the source chain, guardians sign a VAA,
@@ -152,6 +152,8 @@ export default function Portal() {
   const [result, setResult] = useState(null);
   const [log, setLog] = useState([]);
   const logRef = useRef(null);
+  const stopRef = useRef(false);          // "Stop waiting" while polling for the VAA
+  const recipientTouched = useRef(false); // the user typed a recipient: never overwrite it
   const say = useCallback((m) => setLog((l) => [...l.slice(-300), `${new Date().toTimeString().slice(0, 8)} ${m}`]), []);
   useEffect(() => { if (logRef.current) logRef.current.scrollTop = 1e9; }, [log]);
 
@@ -159,7 +161,8 @@ export default function Portal() {
   const srcIsSol = srcChainId === SOLANA, dstIsSol = dstChainId === SOLANA;
   const srcWallet = srcIsSol ? sol.address : evm.address;
   const dstWalletDefault = dstIsSol ? sol.address : evm.address;
-  useEffect(() => { if (dstWalletDefault && !validAddr(dstChainId, recipient)) setRecipient(dstWalletDefault); }, [dstWalletDefault, dstChainId, recipient]);
+  const formKey = `${srcChainId}|${token}|${dstChainId}`;
+  useEffect(() => { if (dstWalletDefault && !recipientTouched.current) setRecipient(dstWalletDefault); }, [dstWalletDefault, dstChainId]);
   useEffect(() => { if (srcChainId === dstChainId) setDstChainId(PORTAL_CHAINS.find((c) => c.id !== srcChainId)?.id); }, [srcChainId, dstChainId]);
   // a picked coin follows the source chain
   useEffect(() => { if (coin) setToken(coin.platforms[src?.cgPlatform] || ""); }, [coin, src]);
@@ -169,8 +172,9 @@ export default function Portal() {
     setRoute(null); setRouteErr(null); setBal(null); setCheck(null);
     if (!validAddr(srcChainId, token) || !src || !dst || srcChainId === dstChainId) return;
     let dead = false;
+    const key = `${srcChainId}|${token}|${dstChainId}`;
     resolveRoute({ srcChainId, token, dstChainId })
-      .then((r) => { if (!dead) setRoute(r); })
+      .then((r) => { if (!dead) setRoute({ ...r, key }); })
       .catch((e) => { if (!dead) setRouteErr(e.shortMessage || e.message); });
     if (srcWallet) {
       const read = srcIsSol
@@ -218,7 +222,7 @@ export default function Portal() {
     const add = (ok, text) => lines.push({ ok, text });
     try {
       const r = await resolveRoute({ srcChainId, token, dstChainId });
-      setRoute(r); setRouteErr(null);
+      setRoute({ ...r, key: formKey }); setRouteErr(null);
       add(true, `Token Bridge route exists: ${src.name} → ${dst.name} will ${r.kind} ${r.dstToken}`);
       const listed = coin?.platforms?.[dst.cgPlatform];
       if (coin && !listed) add(null, `CoinGecko lists no ${coin.symbol} contract on ${dst.name}: nothing to compare the delivered token with — check where it trades before sending`);
@@ -235,9 +239,9 @@ export default function Portal() {
       } else if (!ethers.isAddress(recipient)) add(false, "EVM recipient missing");
       const g = await governor(srcChainId).catch(() => null);
       setGov(g);
-      if (g) add(g.available > 0, `Governor out of ${src.name}: $${Math.round(g.available).toLocaleString()} of $${Math.round(g.limit).toLocaleString()} left today; a single tx above $${Math.round(g.maxTx).toLocaleString()} waits 24 h`);
+      if (g) add(g.available > 0, `Governor out of ${src.name}: $${Math.round(g.available).toLocaleString()} of $${Math.round(g.limit).toLocaleString()} left today; a single tx above $${Math.round(g.maxTx).toLocaleString()} waits 24 h (compare with your amount's USD value yourself: no price here)`);
       else add(null, "Governor limit not readable (Wormholescan API)");
-      if (srcIsSol && r.decimals > 8) add(null, `SPL mint has ${r.decimals} decimals: amounts are truncated to 8 decimals by the bridge`);
+      if (r.decimals > 8) add(null, `token has ${r.decimals} decimals: the bridge moves 8, the rest of the amount stays in the wallet`);
       if (bal != null && Number(amount) > 0) {
         const want = ethers.parseUnits(String(amount), r.decimals);
         add(bal >= want, bal >= want ? `Wallet holds enough (${ethers.formatUnits(bal, r.decimals)})` : `Wallet holds ${ethers.formatUnits(bal, r.decimals)} < ${amount}`);
@@ -253,6 +257,12 @@ export default function Portal() {
 
   // ── step 2+3: wait for the guardians, redeem on the destination ──
   const redeem = useCallback(async (p) => {
+    if (!p.sequence) {
+      if (p.srcChainId !== SOLANA) throw new Error("pending transfer has no sequence");
+      p = { ...p, sequence: await solSequence(solConnection(), p.tx) };
+      savePending(p); setPending(p);
+      say(`Wormhole sequence ${p.sequence}`);
+    }
     const emChain = whId(p.srcChainId);
     const emitter = p.srcChainId === SOLANA ? solEmitterHex() : emitterHex(CHAINS[p.srcChainId].wormhole.tokenBridge);
     const url = `${WH_API}/vaas/${emChain}/${emitter}/${p.sequence}`;
@@ -265,14 +275,27 @@ export default function Portal() {
       } catch (e) {
         if (!/404/.test(e.message) && i % 6 === 0) say(`  wormholescan: ${e.message.slice(0, 80)}`);
       }
-      if (!vaa) { if (i % 12 === 11) say(`  still waiting (${(i + 1) * 10} s)`); await sleep(10000); }
+      if (!vaa) {
+        if (stopRef.current) throw new Error("stopped waiting; the transfer stays pending — press Resume later");
+        if (i % 12 === 11) say(`  still waiting (${(i + 1) * 10} s)`);
+        await sleep(10000);
+      }
     }
     if (!vaa) throw new Error("No VAA after 60 min. Keep this page's pending transfer and press Resume later.");
     say(`✓ VAA signed (${vaa.length} bytes) · https://wormholescan.io/#/tx/${p.tx}`);
+    // the VAA itself says where it delivers: never redeem on a chain the form happens to show
+    const t = parseTransferVaa(vaa);
+    if (t.toChain !== whId(p.dstChainId)) {
+      const real = chainIdFromWormholeId(t.toChain) || (t.toChain === SOL_WH_CHAIN ? SOLANA : null);
+      if (!real) throw new Error(`this transfer delivers to Wormhole chain ${t.toChain}, which this page does not support`);
+      say(`VAA delivers to ${chainName(real)}, not ${chainName(p.dstChainId)}: redeeming on ${chainName(real)}`);
+      p = { ...p, dstChainId: real }; savePending(p); setPending(p);
+    }
+    say(`VAA: ${t.amount.toString()} units (8 dp) → ${t.toChain === SOL_WH_CHAIN ? new PublicKey(t.to).toBase58() : "0x" + Buffer.from(t.to).toString("hex").slice(-40)}`);
     const dstC = chainOf(p.dstChainId);
     if (p.dstChainId === SOLANA) {
-      if (!sol.provider) throw new Error("connect the Solana wallet (Phantom) to redeem");
-      const r = await solRedeem({ connection: solConnection(), wallet: sol.provider, vaa, say });
+      if (!sol.signer) throw new Error("connect the Solana wallet (Phantom) to redeem");
+      const r = await solRedeem({ connection: solConnection(), wallet: sol.signer, vaa, say });
       if (r.already) say("already redeemed on Solana"); else say(`✓ delivered on Solana to token account ${r.to}: ${txUrl(SOLANA, r.signature)}`);
       savePending(null); setPending(null);
       setResult({ chainId: SOLANA, tx: r.signature || null, note: r.already ? "already redeemed" : null });
@@ -295,13 +318,13 @@ export default function Portal() {
     say(`✓ delivered on ${dstC.name}: ${p.amountText || ""} ${p.symbol || ""} → ${p.dstToken}`);
     savePending(null); setPending(null);
     setResult({ chainId: p.dstChainId, tx: tx.hash });
-  }, [evm, sol.provider, say]);
+  }, [evm, sol.signer, say]);
 
   // ── step 1: lock / burn on the source chain ──
   const bridge = async () => {
-    setBusy(true); setAlert(null); setResult(null);
+    setBusy(true); setAlert(null); setResult(null); stopRef.current = false;
     try {
-      if (!route) throw new Error("route not resolved");
+      if (!route || route.key !== formKey) throw new Error("route not resolved for the current token / chains");
       if (!validAddr(dstChainId, recipient)) throw new Error("recipient address");
       let value = ethers.parseUnits(String(amount || "0"), route.decimals);
       const trimmed = trimDust(value, route.decimals);
@@ -317,11 +340,19 @@ export default function Portal() {
         target32 = toHex32(s.ata);
       } else target32 = pad32(recipient);
       let txHash, sequence;
+      const amountText = ethers.formatUnits(value, route.decimals);
       if (srcIsSol) {
-        if (!sol.provider) throw new Error("connect the Solana wallet");
-        const r = await solTransfer({ connection: solConnection(), wallet: sol.provider, mint: token, amount: value, targetChain: dst.wormhole.chainId, targetAddress32: target32, wrapped: route.isWrapped ? { chain: route.originChain, tokenAddress: route.originToken } : null });
+        if (!sol.signer) throw new Error("connect the Solana wallet");
+        const r = await solTransfer({
+          connection: solConnection(), wallet: sol.signer, mint: token, amount: value, targetChain: dst.wormhole.chainId, targetAddress32: target32,
+          wrapped: route.isWrapped ? { chain: route.originChain, tokenAddress: route.originToken } : null,
+          onSent: (sig) => {     // recorded the moment it is broadcast: a confirmation timeout must not lead to a second send
+            say(`transfer sent ${txUrl(SOLANA, sig)}`);
+            const p0 = { srcChainId, dstChainId, tx: sig, sequence: null, dstToken: route.dstToken, symbol: route.symbol, amountText, t: Date.now() };
+            savePending(p0); setPending(p0);
+          },
+        });
         txHash = r.signature; sequence = r.sequence;
-        say(`transfer ${txUrl(SOLANA, txHash)}`);
       } else {
         const signer = await evm.getSigner(srcChainId);
         const erc = new ethers.Contract(token, ERC20, signer);
@@ -339,21 +370,20 @@ export default function Portal() {
         sequence = sequenceFromReceipt(rc, tbAddr);
         if (!sequence) throw new Error("no LogMessagePublished in the receipt (not a Token Bridge transfer?)");
       }
-      const p = { srcChainId, dstChainId, tx: txHash, sequence, dstToken: route.dstToken, symbol: route.symbol, amountText: ethers.formatUnits(value, route.decimals), t: Date.now() };
+      const p = { srcChainId, dstChainId, tx: txHash, sequence, dstToken: route.dstToken, symbol: route.symbol, amountText, t: Date.now() };
       savePending(p); setPending(p);
-      say(`✓ sent from ${src.name}, Wormhole sequence ${sequence}`);
+      say(`✓ sent from ${src.name}${sequence ? `, Wormhole sequence ${sequence}` : ""}`);
       await redeem(p);
     } catch (e) { fail(e); } finally { setBusy(false); }
   };
 
   // ── resume: a transfer sent earlier (this page's pending one, or any source tx hash) ──
   const resume = async (p) => {
-    setBusy(true); setAlert(null); setResult(null);
+    setBusy(true); setAlert(null); setResult(null); stopRef.current = false;
     try {
       if (!p) {
         let sequence;
         if (srcIsSol) {
-          const { solSequence } = await import("../lib/portalSolana");
           sequence = await solSequence(solConnection(), resumeTx.trim());
         } else {
           if (!/^0x[0-9a-fA-F]{64}$/.test(resumeTx)) throw new Error("paste the source transaction hash");
@@ -373,14 +403,14 @@ export default function Portal() {
   const createAta = async () => {
     setBusy(true);
     try {
-      if (!sol.provider) throw new Error("connect Phantom first (it pays the ~0.002 SOL rent)");
-      const sig = await solCreateAta(solConnection(), sol.provider, route.dstToken, recipient);
+      if (!sol.signer) throw new Error("connect Phantom first (it pays the ~0.002 SOL rent)");
+      const sig = await solCreateAta(solConnection(), sol.signer, route.dstToken, recipient);
       say(`token account created ${txUrl(SOLANA, sig)}`);
       setAta(await solAtaState(solConnection(), route.dstToken, recipient));
     } catch (e) { fail(e); } finally { setBusy(false); }
   };
 
-  const ready = !!(srcWallet && route && validAddr(dstChainId, recipient) && Number(amount) > 0 && (!dstIsSol || ata?.exists));
+  const ready = !!(srcWallet && route && route.key === formKey && validAddr(dstChainId, recipient) && Number(amount) > 0 && (!dstIsSol || ata?.exists));
   const input = "border-[1.5px] border-[var(--line-2)] bg-[var(--surface)] px-2 py-1.5 text-xs font-mono focus:outline-none focus:border-[var(--ink)] min-w-0";
   const select = "border-[1.5px] border-[var(--line-2)] bg-[var(--surface)] px-2 py-1.5 text-xs";
   const usd = (v) => "$" + Math.round(v).toLocaleString();
@@ -475,11 +505,11 @@ export default function Portal() {
         <section className="relative bg-white rounded-2xl p-5 space-y-3">
           <span className="tile-tab"><b>02</b>Receive on</span>
           <div className="flex flex-wrap gap-2 items-center">
-            <select className={select} value={dstChainId} onChange={(e) => { setDstChainId(parseChain(e.target.value, 8453)); setRecipient(""); }}>
+            <select className={select} value={dstChainId} onChange={(e) => { setDstChainId(parseChain(e.target.value, 8453)); setRecipient(""); recipientTouched.current = false; }}>
               {PORTAL_CHAINS.filter((c) => c.id !== srcChainId).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
             {dstIsSol && !sol.address && <button type="button" onClick={() => sol.connect("phantom")} className="btn-outline px-3 h-8 text-xs">Phantom</button>}
-            <input className={input + " flex-1"} value={recipient} onChange={(e) => setRecipient(e.target.value.trim())} placeholder={dstIsSol ? "Solana wallet address" : "recipient address (defaults to your wallet)"} spellCheck={false} />
+            <input className={input + " flex-1"} value={recipient} onChange={(e) => { recipientTouched.current = true; setRecipient(e.target.value.trim()); }} placeholder={dstIsSol ? "Solana wallet address" : "recipient address (defaults to your wallet)"} spellCheck={false} />
           </div>
           {route && (
             <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
@@ -512,6 +542,7 @@ export default function Portal() {
             <button type="button" disabled={busy || !ready} onClick={bridge} className="btn-primary px-4 h-10 text-sm disabled:opacity-50">
               {busy ? "Working…" : `Bridge ${src?.name || ""} → ${dst?.name || ""}`}
             </button>
+            {busy && <button type="button" onClick={() => { stopRef.current = true; }} className="btn-outline px-3 h-10 text-sm">Stop waiting (keep pending)</button>}
           </div>
           <div className="flex flex-wrap gap-2 items-center pt-2 border-t border-[var(--line-2)]">
             <span className="text-[11px] text-gray-500">Sent already (Portal, explorer, this page)? paste the {src?.name} tx {srcIsSol ? "signature" : "hash"}:</span>
