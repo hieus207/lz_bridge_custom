@@ -9,6 +9,7 @@ import Alert from "../components/Alert";
 import { CHAINS, CHAIN_LIST, getRpcs, chainName, chainIdFromWormholeId, SOLANA } from "../lib/chains";
 import { makeProvider } from "../lib/onchain";
 import { fetchJson } from "../lib/http";
+import { loadGovernor, governorStatus } from "../lib/wormholeGovernor";
 import {
   SOL_WH_CHAIN, solConnection, solEmitterHex, isSolAddress, toHex32, solTokenInfo, solWrappedMint, solAtaState, solCreateAta,
   solTransfer, solRedeem, solSequence, parseTransferVaa,
@@ -107,11 +108,11 @@ export async function resolveRoute({ srcChainId, token, dstChainId }) {
 }
 
 // Governor: USD cap per source chain shared by every priced token; a single transfer above the big-tx size waits 24h
+// What is left comes from the guardians reporting now (lib/wormholeGovernor), not Wormholescan's stale aggregate.
 async function governor(srcChainId) {
-  const id = whId(srcChainId);
-  const j = await fetchJson(`${WH_API}/governor/limit`, { timeout: 20000 });
-  const g = (j.data || []).find((x) => Number(x.chainId) === id);
-  return g ? { available: Number(g.availableNotional), limit: Number(g.notionalLimit), maxTx: Number(g.maxTransactionSize) } : null;
+  const { byChain, prices } = await loadGovernor();
+  const g = byChain.get(whId(srcChainId));
+  return g ? { ...g, prices } : null;
 }
 
 function Row({ k, v, cls = "" }) {
@@ -239,8 +240,23 @@ export default function Portal() {
       } else if (!ethers.isAddress(recipient)) add(false, "EVM recipient missing");
       const g = await governor(srcChainId).catch(() => null);
       setGov(g);
-      if (g) add(g.available > 0, `Governor out of ${src.name}: $${Math.round(g.available).toLocaleString()} of $${Math.round(g.limit).toLocaleString()} left today; a single tx above $${Math.round(g.maxTx).toLocaleString()} waits 24 h (compare with your amount's USD value yourself: no price here)`);
-      else add(null, "Governor limit not readable (Wormholescan API)");
+      if (!g || g.available == null) add(null, "Governor limit not readable (no guardian reported this chain to Wormholescan in the last 15 min)");
+      else {
+        const fmt = (v) => "$" + Math.round(v).toLocaleString();
+        const price = g.prices ? g.prices.get(`${r.originChain}:${r.originToken}`) : undefined;
+        const left = `Governor out of ${src.name}: ${fmt(g.available)} of ${fmt(g.limit)} left${g.enqueued ? `, ${g.enqueued} transfers waiting in its queue` : ""}`;
+        const mark = (st) => (st === "blocked" ? false : st === "low" ? null : true);
+        if (g.prices && price === undefined) add(true, `${r.symbol} is not on the Governor's priced list: no USD cap applies to it (${left})`);
+        else if (price > 0 && Number(amount) > 0) {
+          const value = Number(amount) * price;
+          add(mark(governorStatus(g, value)),
+            value > g.available ? `${left}; your transfer is worth ${fmt(value)} at the Governor's price: it does NOT fit and would wait in the queue, up to 24 h`
+              : g.maxTx && value > g.maxTx ? `Your transfer is worth ${fmt(value)}, above the ${fmt(g.maxTx)} big-transfer size: it waits 24 h whatever is left (${left})`
+              : `${left}; your transfer is worth ${fmt(value)} at the Governor's price: it fits`);
+        } else {
+          add(mark(governorStatus(g)), `${left}; a single tx above ${fmt(g.maxTx || 0)} waits 24 h (no Governor price for this token: compare with your amount's USD value yourself)`);
+        }
+      }
       if (r.decimals > 8) add(null, `token has ${r.decimals} decimals: the bridge moves 8, the rest of the amount stays in the wallet`);
       if (bal != null && Number(amount) > 0) {
         const want = ethers.parseUnits(String(amount), r.decimals);
@@ -506,7 +522,7 @@ export default function Portal() {
             <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
               <Row k="Token" v={`${route.symbol} · ${route.decimals} decimals · ${route.isWrapped ? "Portal-wrapped, origin " + route.originLabel : "native on " + src.name}`} />
               <Row k="In wallet" v={bal != null ? ethers.formatUnits(bal, route.decimals) : "—"} />
-              {gov && <Row k="Governor" v={`${usd(gov.available)} of ${usd(gov.limit)} left out of ${src.name} today · single tx above ${usd(gov.maxTx)} waits 24 h`} cls={gov.available <= 0 ? "text-[var(--down)]" : ""} />}
+              {gov && gov.available != null && <Row k="Governor" v={`${usd(gov.available)} of ${usd(gov.limit)} left out of ${src.name} now${gov.enqueued ? ` · ${gov.enqueued} transfers waiting in its queue` : ""} · single tx above ${usd(gov.maxTx || 0)} waits 24 h`} cls={governorStatus(gov) === "blocked" ? "text-[var(--down)]" : ""} />}
             </dl>
           )}
           {routeErr && <p className="text-xs text-[var(--down)]">{routeErr}</p>}

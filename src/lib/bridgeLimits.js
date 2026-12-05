@@ -13,6 +13,7 @@ import { cached, fetchJson } from "./http";
 import { multicall, ERC20, findNttManager } from "./onchain";
 import { pickWorkingRpc } from "./bridgeScan";
 import { safeSimulateCredit, solanaMintAuthorityCheck, solanaEscrowCheck } from "./deliveryCheck";
+import { loadGovernor, governorStatus } from "./wormholeGovernor";
 
 const lc = (s) => (typeof s === "string" ? s.toLowerCase() : "");
 const ZERO32 = ethers.ZeroHash;
@@ -707,16 +708,6 @@ const WH_NAMES = {
 };
 const whName = (id) => WH_NAMES[id] || CHAIN_LIST.find((c) => c.wormhole?.chainId === id)?.name || `Wormhole chain ${id}`;
 
-const loadGovernor = () => cached("wh-governor", async () => {
-  const [limits, tokens] = await Promise.all([
-    fetchJson("https://api.wormholescan.io/api/v1/governor/limit", { timeout: 20000 }),
-    fetchJson("https://api.wormholescan.io/v1/governor/token_list", { timeout: 20000 }).catch(() => null),
-  ]);
-  const byChain = new Map((limits.data || []).map((x) => [Number(x.chainId), x]));
-  const governed = tokens ? new Set((tokens.entries || []).map((t) => `${t.originChainId}:${lc(t.originAddress)}`)) : null;
-  return { byChain, governed };
-});
-
 const NTT = new ethers.Interface([
   "function minter() view returns (address)",
   "function getMode() view returns (uint8)",
@@ -818,7 +809,7 @@ const WH_ID_BY_NAME = Object.fromEntries([
 ]);
 
 async function portalLimits({ token, chainId, provider, finding, attestedOn = [] }) {
-  const { byChain, governed } = await loadGovernor();
+  const { byChain, prices: governed } = await loadGovernor();
   const isSolana = chainId === SOLANA;
   const here = isSolana ? 1 : CHAINS[chainId]?.wormhole?.chainId;
   let origin = null;
@@ -844,12 +835,13 @@ async function portalLimits({ token, chainId, provider, finding, attestedOn = []
   const chainRow = (whId, label) => {
     const g = byChain.get(whId);
     if (!g) return null;
-    const avail = Number(g.availableNotional);
-    const limit = Number(g.notionalLimit);
+    const status = governorStatus(g);
+    const note = g.available == null ? "No guardian reported this chain in the last 15 min: what is left is unknown"
+      : status === "blocked" ? `Cap used up: a transfer above what is left waits in the Governor queue, up to 24h${g.enqueued ? ` (${g.enqueued} waiting now)` : ""}`
+      : g.enqueued ? `${g.enqueued} transfer${g.enqueued > 1 ? "s" : ""} waiting in the Governor queue now` : undefined;
     return {
-      route: label, dir: "out", usd: true, availableUsd: avail, capacityUsd: limit,
-      refill: "rolling 24h", maxTxUsd: Number(g.maxTransactionSize) || null,
-      status: !limit ? "unlimited" : avail <= 0 ? "blocked" : avail * 10 < limit ? "low" : "ok",
+      route: label, dir: "out", usd: true, availableUsd: g.available, capacityUsd: g.limit,
+      refill: "rolling 24h", maxTxUsd: g.maxTx, status, note,
     };
   };
   const rows = [];

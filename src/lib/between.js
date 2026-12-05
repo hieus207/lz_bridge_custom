@@ -622,7 +622,7 @@ const nttNoLimit = (cap, decimals) => cap != null && BigInt(cap) >= UINT64_MAX *
 const toLimit = (row, decimals, unit, { ntt = false } = {}) => {
   if (!row) return null;
   if (ntt && nttNoLimit(row.capacity, decimals)) return null;
-  if (row.usd) return row.capacityUsd ? { available: String(row.availableUsd), capacity: String(row.capacityUsd), unit: "USD" } : null;
+  if (row.usd) return row.capacityUsd && row.availableUsd != null ? { available: String(row.availableUsd), capacity: String(row.capacityUsd), unit: "USD" } : null;
   let available = row.available ?? null;
   let capacity = row.capacity ?? null;
   if (row.inbound?.capacity != null && (available == null || row.inbound.available < available)) {
