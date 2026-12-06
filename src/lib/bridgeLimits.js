@@ -14,6 +14,14 @@ import { multicall, ERC20, findNttManager } from "./onchain";
 import { pickWorkingRpc } from "./bridgeScan";
 import { safeSimulateCredit, solanaMintAuthorityCheck, solanaEscrowCheck } from "./deliveryCheck";
 import { loadGovernor, governorStatus } from "./wormholeGovernor";
+import { loadLzStuck, stuckText } from "./lzStuck";
+
+// Lane with old undelivered messages and none delivered since (LayerZero Scan): flag the row
+const markStuck = (row, s) => {
+  if (!s) return;
+  row.stuck = s;
+  row.status = "blocked";
+};
 
 const lc = (s) => (typeof s === "string" ? s.toLowerCase() : "");
 const ZERO32 = ethers.ZeroHash;
@@ -253,6 +261,9 @@ export async function checkLzDelivery({ provider, oft, srcChainId, dstEid, amoun
   const send = await lzSendSide(provider, oft, endpointAddr, Number(dstEid), decimals).catch(() => null);
   if (send?.status === "blocked") return { status: "blocked", chain: lzChainLabel(key), note: `lane closed on this side — ${send.note}` };
   const srcEid = CHAINS[srcChainId]?.lzKey ? byKey.get(CHAINS[srcChainId].lzKey) : null;
+  // Everything on-chain can pass while a required DVN verifies nothing: look at what was actually delivered
+  const s = srcEid ? (await loadLzStuck(srcEid, oft))?.get(Number(dstEid)) : null;
+  if (s) return { status: "blocked", chain: lzChainLabel(key), note: `${stuckText(s)} — stuck tx: ${s.url}`, stuck: s };
   return destVerdict(await withTimeout(lzDestSide({
     key, peer32, srcEid, decimals, now: Math.floor(Date.now() / 1000), amount, recipient,
   }), 30000, "dst"), key, amount, decimals);
@@ -302,6 +313,7 @@ async function lzLimits({ address, chainId, provider, decimals, rpcUrl }) {
   const endpointAddr = res[res.length - 1];
   const paused = res[res.length - 2];
 
+  const stuck = srcEid ? await loadLzStuck(srcEid, address) : null;
   const rows = await Promise.all(routes.map(async (r, i) => {
     const [canSend, rl, outRl, quote] = res.slice(i * perRoute.length, (i + 1) * perRoute.length);
     const key = byEid.get(r.eid);
@@ -322,6 +334,7 @@ async function lzLimits({ address, chainId, provider, decimals, rpcUrl }) {
       row.note = [row.note, send.note].filter(Boolean).join(" · ");
     }
     if (send?.status !== "blocked" && srcEid) await attachDest(row, { key, peer32: r.peer, srcEid, decimals, now });
+    markStuck(row, stuck?.get(r.eid));
     return row;
   }));
 
@@ -345,6 +358,7 @@ async function lzSolanaLimits({ token }) {
   const peers = await getPeerLimits(sol, t, [...byEid.keys()].filter((e) => e !== SOLANA_EID));
   if (!peers.length) return { rows: [], notes: ["No peers set on this OFT"] };
   const now = Math.floor(Date.now() / 1000);
+  const stuck = t.oftStore ? await loadLzStuck(SOLANA_EID, t.oftStore) : null;
   const rows = await Promise.all(peers.map(async (p) => {
     const key = byEid.get(p.eid);
     const row = { route: `→ ${lzChainLabel(key)}`, dir: "out" };
@@ -363,6 +377,7 @@ async function lzSolanaLimits({ token }) {
         .filter(Boolean).join(" · ");
       row.status = worse(row.status, statusOf(p.inbound.available, p.inbound.capacity, decimals));
     }
+    markStuck(row, stuck?.get(p.eid));
     return row;
   }));
   const notes = [];

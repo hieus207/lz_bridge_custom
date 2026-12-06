@@ -10,6 +10,7 @@ import { CHAINS, CHAIN_LIST, getRpcs, explorerAddressUrl, chainName, SOLANA, isB
 import { getCustomChain, removeCustomChain } from "../lib/customChains";
 import { scanToken, PROTOCOL_KEYS } from "../lib/bridgeScan";
 import { limitKind, readLimits, fmtAmount, fmtUsd } from "../lib/bridgeLimits";
+import { stuckText } from "../lib/lzStuck";
 
 const PROXY = process.env.REACT_APP_OKLINK_PROXY ||
   (process.env.NODE_ENV === "development" ? "http://localhost:3001" : "");
@@ -88,9 +89,9 @@ const LIMIT_STATUS = {
 };
 const STATUS_RANK = { blocked: 4, low: 3, unknown: 2, ok: 1, unlimited: 0 };
 
-function StatusChip({ status }) {
+function StatusChip({ status, label }) {
   const s = LIMIT_STATUS[status] || LIMIT_STATUS.unlimited;
-  return <span className={`px-1.5 py-px text-[10px] font-bold uppercase tracking-wider border-[1.5px] whitespace-nowrap ${s.cls}`}>{s.label}</span>;
+  return <span className={`px-1.5 py-px text-[10px] font-bold uppercase tracking-wider border-[1.5px] whitespace-nowrap ${s.cls}`}>{label || s.label}</span>;
 }
 
 // "available / capacity" for one direction
@@ -163,7 +164,7 @@ function LimitsPanel({ kind, f, ctx }) {
         {state.loading ? (
           <span className="text-[10px] text-gray-400">reading…</span>
         ) : rows.length ? (
-          <StatusChip status={worst} />
+          <StatusChip status={worst} label={rows[0]?.stuck ? "Blocked?" : undefined} />
         ) : null}
         {!state.loading && (
           <button type="button" onClick={run} className="ml-auto text-[10px] text-gray-400 hover:text-gray-900 uppercase tracking-wider">
@@ -206,9 +207,14 @@ function LimitsPanel({ kind, f, ctx }) {
                     {r.maxTxUsd != null && <div className="text-gray-500">&gt; {fmtUsd(r.maxTxUsd)}/tx waits 24h</div>}
                     {r.liquidity != null && <div className="text-gray-500" title="Tokens held by the destination adapter. A lockbox can only release this much; a mint/burn adapter is not limited by it.">dest adapter holds {fmtAmount(r.liquidity, dec)}</div>}
                     {r.note && <div className="text-gray-500">{r.note}</div>}
+                    {r.stuck && (
+                      <div className="text-[var(--down)]">
+                        ⚠ {stuckText(r.stuck)} · <a className="underline" href={r.stuck.url} target="_blank" rel="noreferrer">stuck tx {r.stuck.txHash.slice(0, 10)}… ↗</a>
+                      </div>
+                    )}
                   </td>
                   <td className="pr-2 py-1 text-gray-500">{r.refill || r.inbound?.refill || "—"}</td>
-                  <td className="py-1 text-right"><StatusChip status={r.status} /></td>
+                  <td className="py-1 text-right"><StatusChip status={r.status} label={r.stuck ? "Blocked?" : undefined} /></td>
                 </tr>
               ))}
             </tbody>
