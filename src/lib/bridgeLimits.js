@@ -726,6 +726,7 @@ const whName = (id) => WH_NAMES[id] || CHAIN_LIST.find((c) => c.wormhole?.chainI
 const NTT = new ethers.Interface([
   "function minter() view returns (address)",
   "function getMode() view returns (uint8)",
+  "function token() view returns (address)",
   "function getCurrentOutboundCapacity() view returns (uint256)",
   "function getOutboundLimitParams() view returns ((uint72 limit, uint72 currentCapacity, uint64 lastTxTimestamp))",
   "function getCurrentInboundCapacity(uint16) view returns (uint256)",
