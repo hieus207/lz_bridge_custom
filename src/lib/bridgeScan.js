@@ -251,17 +251,39 @@ const isListed = (f, type) =>
   f.sources.length === 1 && f.sources[0] === "WormholeScan" && f.details.some(([k, v]) => k === "Type" && v === type);
 // The manager on this chain; failing that, a manager found on another chain of the listing tells
 // us ours (same address — usual for deterministic deploys — or its getPeer for this chain).
+// NTT rows of WormholeScan that concern `token` on `chain`: the ones naming it there, then the NTT
+// rows of the same coin. Rows are keyed by CoinGecko id and an NTT row can carry another address
+// for this chain (SPACE: Ethereum token only in the Portal row, the NTT row has it on BNB) — a
+// lock-mode manager outside the top holders is then reachable only through the other chains.
+async function nttListings(token, chain) {
+  if (!chain?.cgPlatform) return [];
+  const list = await loadWormholeScan().catch(() => []);
+  const rows = Array.isArray(list) ? list : [];
+  const here = (t) => lc(t.platforms?.[chain.cgPlatform]) === lc(token);
+  const ids = new Set(rows.filter(here).map((t) => t.coingecko_id).filter(Boolean));
+  const ntt = rows.filter((t) => t.type === "NATIVE_TOKEN_TRANSFER");
+  return [...ntt.filter(here), ...ntt.filter((t) => !here(t) && ids.has(t.coingecko_id))];
+}
+
 async function locateNttManager({ token, chain, provider }) {
   const here = await findNttManager(provider, token, { chainId: chain?.id, blockTime: chain?.blockTime }).catch(() => null);
   if (here || !chain?.wormhole) return here;
-  const listing = (await loadWormholeScan().catch(() => []))
-    .find((t) => t.type === "NATIVE_TOKEN_TRANSFER" && lc(t.platforms?.[chain.cgPlatform]) === lc(token));
-  const others = CHAIN_LIST.filter((c) => c.id !== chain.id && c.wormhole && listing?.platforms?.[c.cgPlatform]?.startsWith?.("0x"));
-  const found = await Promise.all(others.slice(0, 5).map(async (c) => {
+  // The same token on the other chains of its listing(s): [chain, address], each once
+  const seen = new Set();
+  const others = [];
+  for (const listing of await nttListings(token, chain)) {
+    for (const c of CHAIN_LIST) {
+      const a = listing.platforms?.[c.cgPlatform];
+      if (c.id === chain.id || !c.wormhole || !a?.startsWith?.("0x") || seen.has(`${c.id}:${lc(a)}`)) continue;
+      seen.add(`${c.id}:${lc(a)}`);
+      others.push([c, a]);
+    }
+  }
+  const found = await Promise.all(others.slice(0, 5).map(async ([c, a]) => {
     try {
       const picked = await pickWorkingRpc(c.id);
       if (!picked) return null;
-      const t = ethers.getAddress(listing.platforms[c.cgPlatform]);
+      const t = ethers.getAddress(a);
       const m = await withTimeout(findNttManager(picked.provider, t, { chainId: c.id, blockTime: c.blockTime, maxCalls: 6 }), 25000, c.name);
       return m ? { provider: picked.provider, manager: m } : null;
     } catch { return null; }
@@ -277,7 +299,10 @@ async function locateNttManager({ token, chain, provider }) {
 async function verifyNtt(state, { token, chain, provider, setMeta }) {
   const wh = state.protocols.Wormhole;
   const listed = wh.findings.filter((f) => isListed(f, "NATIVE_TOKEN_TRANSFER"));
-  if (!listed.length || wh.findings.some((f) => f.confidence === "high" && /NTT Manager/.test(f.title))) return;
+  if (wh.findings.some((f) => f.confidence === "high" && /NTT Manager/.test(f.title))) return;
+  // Not listed as NTT on this chain: still look when the same coin has an NTT row elsewhere
+  // (found only with on-chain proof — a manager here whose token() is this token)
+  if (!listed.length && !(chain?.wormhole && (await nttListings(token, chain)).length)) return;
   setMeta({ progress: "Looking for the NTT manager on-chain…" });
   const manager = await withTimeout(locateNttManager({ token, chain, provider }), 60000, "NTT").catch(() => null);
   if (manager) {
@@ -287,6 +312,7 @@ async function verifyNtt(state, { token, chain, provider, setMeta }) {
     });
     return;
   }
+  if (!listed.length) return; // nothing was claimed for this chain
   wh.findings = wh.findings.filter((f) => !listed.includes(f));
   wh.findings.push({
     protocol: "Wormhole",
