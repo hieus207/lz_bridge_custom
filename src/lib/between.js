@@ -21,6 +21,7 @@ import { scanSolanaToken } from "./solanaScan";
 import { multicall, ERC20 } from "./onchain";
 import { providerFor, loadLzEids, loadCcipChains, loadCcipToken, readLimits } from "./bridgeLimits";
 import { safeSimulateCredit, solanaMintAuthorityCheck } from "./deliveryCheck";
+import { stuckText } from "./lzStuck";
 import { makeSolana, resolveSolanaOft, getPeerLimits, SOLANA_EID, SOLANA_RPCS } from "./solanaOft";
 
 const SITE = "https://hltbridge.vercel.app";
@@ -548,24 +549,25 @@ async function portalArrival(S, D) {
   if (!whId(S.chain) || !whD) return null;
   const o = await portalOrigin(S);
   const ev = [`${S.name} token ${S.token}: ${o.wrapped ? `Portal-wrapped, origin chain ${o.wh} ${o.addr32}` : "native (not Portal-wrapped)"}`];
+  const origin = `${o.wh}:${lc(o.addr32)}`; // the Governor prices tokens by origin
   if (o.wh === whD) {
     const back = addrOn(D.chain, o.addr32);
     ev.push(`origin is ${D.name}: unlocks the original ${back}`);
-    return { token: back, kind: "unwrap", evidence: ev };
+    return { token: back, kind: "unwrap", origin, evidence: ev };
   }
   if (isSol(D.chain)) {
     const ch = u16be(o.wh);
     const mint = pda([Buffer.from("wrapped"), ch, ethers.getBytes(o.addr32)], WH_SOLANA_TOKEN_BRIDGE);
     const info = await solAccount(mint);
     ev.push(`Solana wrapped mint PDA ${mint.toBase58()} ${info ? "exists (attested)" : "not created (never attested)"}`);
-    return info ? { token: mint.toBase58(), kind: "wrapped", evidence: ev } : { token: null, evidence: ev };
+    return info ? { token: mint.toBase58(), kind: "wrapped", origin, evidence: ev } : { token: null, evidence: ev };
   }
   const pD = await evm(D.chain);
   const [w] = await multicall(pD, [{ target: CHAINS[D.chain].wormhole.tokenBridge, iface: TB, fn: "wrappedAsset", args: [o.wh, o.addr32] }]);
   if (w == null) throw new Error(`Portal: Token Bridge on ${D.name} unreadable`);
   const real = w !== ethers.ZeroAddress;
   ev.push(`${D.name} Token Bridge wrappedAsset(${o.wh}, …) = ${real ? w : "0x0 (never attested)"}`);
-  return real ? { token: w, kind: "wrapped", evidence: ev } : { token: null, evidence: ev };
+  return real ? { token: w, kind: "wrapped", origin, evidence: ev } : { token: null, evidence: ev };
 }
 
 // ─── Side scans ──────────────────────────────────────────────────────────────
@@ -651,6 +653,11 @@ async function enrich(route, ctx) {
         route.deliveryOk = row.status === "blocked" ? false : okOf(row.delivery?.status);
         if (row.note) route.evidence.push(`limits: ${row.note}`);
         if (row.delivery?.note) route.evidence.push(`destination credit: ${row.delivery.status}${row.delivery.note ? ` — ${row.delivery.note}` : ""}`);
+        if (row.stuck) {
+          // Messages on this lane stopped being delivered (LayerZero Scan): row.status is "blocked", so deliveryOk is false
+          route.stuck = row.stuck;
+          route.evidence.push(`${stuckText(row.stuck)} — stuck tx: ${row.stuck.url}`);
+        }
       }
     } else if (route.protocol === "CCIP") {
       const { nameBySel, selByChain } = await loadCcipChains();
@@ -702,8 +709,13 @@ async function enrich(route, ctx) {
         route.limit = toLimit((r.rows || []).find((x) => x.route === "← Solana"), dd, unit, { ntt: true });
       }
     } else if (route.protocol === "Wormhole Portal") {
-      const r = await lim({ kind: "portal", finding: { title: "Portal", details: [] }, token: S.token, chainId: S.chain });
-      if (!(r.notes || []).some((n) => /not on the Governor/.test(n))) route.limit = toLimit((r.rows || [])[0], srcDecimals, unit);
+      const r = await lim({ kind: "portal", finding: { title: "Portal", details: [] }, token: S.token, chainId: S.chain, origin: lane.origin });
+      if (!(r.notes || []).some((n) => /not on the Governor/.test(n))) {
+        const row = (r.rows || [])[0];
+        route.limit = toLimit(row, srcDecimals, unit);
+        if (row?.status) route.limitStatus = row.status; // ok | low | blocked | unknown, from the live guardians
+        if (row?.note) route.evidence.push(`Governor: ${row.note}`);
+      }
       if (lane.kind === "wrapped") {
         route.deliveryOk = true;
         route.evidence.push("Token Bridge mints its own wrapped asset");

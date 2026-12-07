@@ -823,7 +823,7 @@ const WH_ID_BY_NAME = Object.fromEntries([
   ...CHAIN_LIST.filter((c) => c.wormhole).map((c) => [c.name, c.wormhole.chainId]),
 ]);
 
-async function portalLimits({ token, chainId, provider, finding, attestedOn = [] }) {
+async function portalLimits({ token, chainId, provider, finding, attestedOn = [], origin: knownOrigin = null }) {
   const { byChain, prices: governed } = await loadGovernor();
   const isSolana = chainId === SOLANA;
   const here = isSolana ? 1 : CHAINS[chainId]?.wormhole?.chainId;
@@ -843,6 +843,7 @@ async function portalLimits({ token, chainId, provider, finding, attestedOn = []
     ]);
     if (oc != null && nc) origin = `${Number(oc)}:${lc(nc)}`;
   }
+  if (knownOrigin) origin = knownOrigin; // read from the Token Bridge by the caller (a wrapped Solana mint is priced by its origin)
   const notes = [];
   if (governed && origin && !governed.has(origin)) {
     notes.push("Token is not on the Governor's priced list → no USD cap applies to it");
@@ -966,13 +967,13 @@ export function limitKind(protocol, f, chainId) {
   return null;
 }
 
-export async function readLimits({ kind, finding, token, chainId, rpcUrl, decimals }) {
+export async function readLimits({ kind, finding, token, chainId, rpcUrl, decimals, origin }) {
   if (chainId === SOLANA) {
     const args = { address: finding.address, token, chainId, decimals, finding };
     switch (kind) {
       case "ccip": return ccipLimits(args);
       case "lz": return lzSolanaLimits(args);
-      case "portal": return portalLimits({ ...args, attestedOn: finding.destinations || [] });
+      case "portal": return portalLimits({ ...args, origin, attestedOn: finding.destinations || [] });
       case "hyperlane": return hyperlaneSolanaLimits(args);
       default: return { rows: [], notes: [] };
     }
@@ -984,7 +985,7 @@ export async function readLimits({ kind, finding, token, chainId, rpcUrl, decima
     case "lz": return lzLimits(args);
     case "ccip": return ccipLimits(args);
     case "ntt": return nttLimits({ ...args, address: /Manager/.test(finding.title) ? finding.address : null });
-    case "portal": return portalLimits({ ...args, attestedOn: finding.destinations || [] });
+    case "portal": return portalLimits({ ...args, origin, attestedOn: finding.destinations || [] });
     case "hyperlane": return hyperlaneLimits(args);
     default: return { rows: [], notes: [] };
   }
